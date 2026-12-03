@@ -1,0 +1,207 @@
+# CityFlow 单机编排
+#
+# 拓扑：
+#   宿主机 MySQL（不在容器里，用 host.docker.internal 访问）
+#   redis / kafka 由本文件管理
+#   registry → gateway / driver / trip / pricing 依次依赖
+#
+# 网络：compose 自动建 cityflow_default，服务名即 DNS 名。
+#       trip 调 driver 写 http://driver:8082，不需要知道 IP。
+#
+# 启动：docker compose up -d
+# 停止：docker compose down          （保留数据卷）
+# 清空：docker compose down -v       （连数据卷一起删）
+
+name: cityflow
+
+services:
+
+  # ============================ 基础设施 ============================
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  kafka:
+    image: apache/kafka:3.9.0
+    # hostname 必须显式指定。
+    # 下面 INTERNAL / EXTERNAL 两个 listener 都绑在 kafka 这个主机名上，
+    # 而容器默认 hostname 是一串随机 ID，容器内解析不到 kafka 就绑不上端口。
+    # 设了 hostname 之后 Docker 会把 "容器IP kafka" 写进 /etc/hosts，自解析成立。
+    hostname: kafka
+    ports:
+      - "9092:9092"
+    environment:
+      # KRaft 单节点：既是 broker 又是 controller
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+
+      # 三个 listener 的分工：
+      #   INTERNAL   容器之间用，客户端拿到的地址是 kafka:9093
+      #   EXTERNAL   宿主机用（IDEA 里直接跑服务时），地址是 localhost:9092
+      #   CONTROLLER KRaft 内部选主用，不对外
+      #
+      # 这里坚决不能写 0.0.0.0。Kafka 在 KRaft 格式化阶段（StorageTool）会汇总
+      # 所有 listener 的对外端点做校验，凡是解析结果是通配地址就直接抛
+      # "advertised.listeners cannot use the nonroutable meta-address 0.0.0.0"。
+      # INTERNAL/EXTERNAL 有 KAFKA_ADVERTISED_LISTENERS 覆盖，被覆盖后不暴露 0.0.0.0；
+      # CONTROLLER 没有覆盖项，会原样回落成 listeners 里的值——这就是之前一直失败的原因。
+      # 所以三个都写成具体地址：INTERNAL/EXTERNAL 用容器名（其他容器靠 DNS 可达），
+      # CONTROLLER 用 127.0.0.1（只在容器内自连，单节点不需要对外）。
+      KAFKA_LISTENERS: INTERNAL://kafka:9093,CONTROLLER://127.0.0.1:9094,EXTERNAL://kafka:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9093,EXTERNAL://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      # 与上面 CONTROLLER 的监听地址保持一致，必须是 127.0.0.1 而不是 kafka，
+      # 否则选主时会去连 kafka:9094，而容器内并没有监听那个地址。
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@127.0.0.1:9094
+
+      # 单节点必须把副本因子压到 1，否则 topic 创建会失败（要求 3 副本但只有 1 个 broker）
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      # 用 broker 自带的脚本探活，比端口探测准：端口开着不代表 broker 已经选完主。
+      # 必须探 INTERNAL(kafka:9093)，不能探 localhost:9092——后者是 EXTERNAL 的端口，
+      # 绑在容器 IP 上而不是回环地址，探 127.0.0.1 会一直连不上。
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:9093 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 30s
+
+  # 自动创建 topic。
+  # 不建的话 AUTO_CREATE 会按 1 个分区创建，消费端 concurrency=3 就有 2 个线程空转。
+  kafka-init:
+    image: apache/kafka:3.9.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9093 \
+          --create --if-not-exists --topic driver-location --partitions 3 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9093 \
+          --create --if-not-exists --topic trip-event --partitions 3 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9093 --list
+    restart: "no"
+
+  # ============================ 应用服务 ============================
+
+  registry:
+    image: cityflow/registry:dev
+    ports:
+      - "8761:8761"
+    environment:
+      # 注册中心对外宣告自己的名字。其他服务靠这个名字找到它
+      EUREKA_HOSTNAME: registry
+    healthcheck:
+      # 镜像里没有 curl，用 bash 的 /dev/tcp 探端口。
+      # Tomcat 是在 Spring 容器 refresh 的最后阶段才 bind 的，端口通了基本等于应用就绪。
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8761' 2>/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 40s
+
+  pricing:
+    image: cityflow/pricing:dev
+    ports:
+      - "8086:8086"
+    environment:
+      MYSQL_HOST: host.docker.internal
+      MYSQL_USER: root
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-123456}
+      REDIS_HOST: redis
+      EUREKA_HOST: registry
+      # 用服务名注册而不是容器 IP：容器重启换 IP 后，其他服务靠 DNS 仍然能连上
+      EUREKA_INSTANCE_HOSTNAME: pricing
+      EUREKA_INSTANCE_PREFER_IP_ADDRESS: "false"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      registry:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  driver:
+    image: cityflow/driver:dev
+    ports:
+      - "8082:8082"
+    environment:
+      MYSQL_HOST: host.docker.internal
+      MYSQL_USER: root
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-123456}
+      REDIS_HOST: redis
+      # 容器内走 INTERNAL listener，拿到的 broker 地址是 kafka:9093
+      KAFKA_SERVERS: kafka:9093
+      EUREKA_HOST: registry
+      EUREKA_INSTANCE_HOSTNAME: driver
+      EUREKA_INSTANCE_PREFER_IP_ADDRESS: "false"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      registry:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+
+  trip:
+    image: cityflow/trip:dev
+    ports:
+      - "8085:8085"
+    environment:
+      MYSQL_HOST: host.docker.internal
+      MYSQL_USER: root
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-123456}
+      REDIS_HOST: redis
+      KAFKA_SERVERS: kafka:9093
+      EUREKA_HOST: registry
+      EUREKA_INSTANCE_HOSTNAME: trip
+      EUREKA_INSTANCE_PREFER_IP_ADDRESS: "false"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      registry:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+
+  gateway:
+    image: cityflow/gateway:dev
+    ports:
+      - "8080:8080"
+    environment:
+      REDIS_HOST: redis
+      EUREKA_HOST: registry
+      EUREKA_INSTANCE_HOSTNAME: gateway
+      EUREKA_INSTANCE_PREFER_IP_ADDRESS: "false"
+    depends_on:
+      registry:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  redis-data:
+  kafka-data:

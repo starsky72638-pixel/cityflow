@@ -1,0 +1,108 @@
+### ============================================================================
+### 阶段 2 测试：跨服务调用验证
+### 前置：三个进程都启动
+###   cityflow-registry  8761
+###   cityflow-driver    8082
+###   cityflow-trip      8085
+### ============================================================================
+
+
+### 1. 先确认 driver 服务独立可用（8082）
+GET http://localhost:8082/drivers/candidates?cityId=1&limit=3
+
+### 期望：三个司机，按服务分倒序 2001(4.98) / 2002(4.95) / 2003(4.92)
+
+
+### 2. 下单（trip 服务，8085）—— 期望 201，记下返回的 id
+POST http://localhost:8085/trips
+Content-Type: application/json
+
+{
+  "passengerId": 1002,
+  "cityId": 1,
+  "originLng": 116.404,
+  "originLat": 39.915,
+  "originAddress": "前门",
+  "destLng": 116.434,
+  "destLat": 39.908,
+  "destAddress": "建国门"
+}
+
+### 3. ★ 派单 —— 关键一步
+### 这一步 trip 服务会通过 Feign 调 cityflow-driver 的 /drivers/candidates
+### 期望 200，driverId=2001
+### 控制台能看到 Feign 的 DEBUG 日志：请求发到了 10.x.x.x:8082
+POST http://localhost:8085/trips/2126187063310913538/dispatch
+
+### 4. 接单 —— 期望 200，status=2
+POST http://localhost:8085/trips/2126187063310913538/accept
+Content-Type: application/json
+
+{
+  "driverId": 2001
+}
+
+### 5. 到达 —— 期望 200，status=3
+POST http://localhost:8085/trips/2126187063310913538/arrive
+Content-Type: application/json
+
+{
+  "driverId": 2001
+}
+
+### 6. 上车 —— 期望 200，status=4
+POST http://localhost:8085/trips/2126187063310913538/start
+Content-Type: application/json
+
+{
+  "driverId": 2001
+}
+
+### 7. 完成 —— 期望 200，status=5，actualFare=36.75，activeDriverId=null
+POST http://localhost:8085/trips/2126187063310913538/finish
+Content-Type: application/json
+
+{
+  "driverId": 2001,
+  "distanceM": 8500,
+  "durationS": 1200
+}
+
+### 8. 支付 —— 期望 200，status=6
+POST http://localhost:8085/trips/2126187063310913538/pay
+
+### 9. 流水 —— 期望 6 条，从 0→1 一直到 5→6
+GET http://localhost:8085/trips/2126187063310913538/logs
+
+
+### ============================================================================
+### 10. 故障演练：证明它真的是跨进程调用
+### ============================================================================
+### 操作：把 driver 服务停掉（Run 窗口点红色方块），但 trip 和 registry 继续运行
+### 然后新建一单并派单，观察结果
+###
+### 期望：503 "依赖服务暂时不可用"
+### 这说明 trip 拿不到 driver 的响应就派不了单——单体时代不可能出现这种情况
+### 恢复：重新启动 driver 服务，等 5~10 秒（注册心跳 + 注册表刷新），再派一次应该成功
+
+
+### 11. 故障期间下单不受影响（下单只用本地库，不调 driver）
+POST http://localhost:8085/trips
+Content-Type: application/json
+
+{
+  "passengerId": 1003,
+  "cityId": 1,
+  "originLng": 116.41,
+  "originLat": 39.92,
+  "originAddress": "东单",
+  "destLng": 116.44,
+  "destLat": 39.93,
+  "destAddress": "朝阳门"
+}
+
+### 期望：201 —— 下单成功了，但下一步派单会失败
+### 这就是「部分功能可用」：核心链路降级，但下单入口没死
+
+### 12. 故障期间派单 —— 期望 503 "依赖服务暂时不可用"
+POST http://localhost:8085/trips/2126295601458790402/dispatch

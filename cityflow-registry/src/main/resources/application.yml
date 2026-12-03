@@ -1,0 +1,39 @@
+server:
+  port: 8761
+
+spring:
+  application:
+    name: cityflow-registry
+
+eureka:
+  instance:
+    # 容器里 localhost 指容器自己，必须能覆盖。
+    # 本地开发不传这个变量，行为与改造前完全一致。
+    hostname: ${EUREKA_HOSTNAME:localhost}
+
+  # 注册中心自己不需要注册自己，也不需要从别人那里拉服务列表。
+  # 这两行留空的话，启动日志会一直刷 "Cannot execute request on any known server"。
+  client:
+    register-with-eureka: false
+    fetch-registry: false
+    service-url:
+      defaultZone: http://${EUREKA_HOST:localhost}:${EUREKA_PORT:8761}/eureka/
+
+  server:
+    # 自我保护：注册中心一段时间收不到心跳时，会认为「可能是网络问题」而不是「服务挂了」，
+    # 于是拒绝摘除任何实例。线上这能防止大面积误摘，但本地开发必须关掉，
+    # 否则你停掉一个服务，它会在列表里赖着不走，看着像启动失败。
+    enable-self-preservation: false
+
+    # 清理间隔，默认 60 秒。本地调小到 5 秒，停服务后能快速从列表消失。
+    eviction-interval-timer-in-ms: 5000
+
+    # 注册表变更后多久推送给客户端，默认 30 秒。
+    # 这个参数最容易被忽略：服务明明注册成功了，控制台却要等半分钟才显示，
+    # 新手会以为注册失败反复重启。调小到 3 秒，启动后马上能看到。
+    response-cache-update-interval-ms: 3000
+
+logging:
+  level:
+    com.netflix.eureka: warn
+    com.netflix.discovery: warn

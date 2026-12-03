@@ -1,0 +1,118 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>com.cityflow</groupId>
+    <artifactId>cityflow</artifactId>
+    <version>1.0.0-SNAPSHOT</version>
+    <packaging>pom</packaging>
+    <name>cityflow</name>
+    <description>城市实时运力调度平台</description>
+
+    <modules>
+        <!-- 注册中心必须先启动，其他服务启动时来这里注册 -->
+        <module>cityflow-registry</module>
+        <!-- 司机服务：第一个真正注册进来的业务服务 -->
+        <module>cityflow-driver</module>
+        <!-- 行程服务：通过 Feign 调 cityflow-driver，全项目第一处跨进程调用 -->
+        <module>cityflow-trip</module>
+        <!-- 计价服务：规则进库，trip 通过 Feign 调它算钱 -->
+        <module>cityflow-pricing</module>
+        <!-- 网关：唯一对外入口，8080，剥离 /api 前缀后转发 -->
+        <module>cityflow-gateway</module>
+        <!-- 阶段 1 单体，保留作为「拆前对照」，阶段 2 完成后可决定去留 -->
+        <module>cityflow-app</module>
+    </modules>
+
+    <properties>
+        <java.version>23</java.version>
+        <maven.compiler.release>23</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
+
+        <spring-boot.version>3.5.6</spring-boot.version>
+        <spring-cloud.version>2025.0.0</spring-cloud.version>
+        <mybatis-plus.version>3.5.7</mybatis-plus.version>
+        <lombok.version>1.18.36</lombok.version>
+    </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-dependencies</artifactId>
+                <version>${spring-boot.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>org.springframework.cloud</groupId>
+                <artifactId>spring-cloud-dependencies</artifactId>
+                <version>${spring-cloud.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>com.baomidou</groupId>
+                <artifactId>mybatis-plus-spring-boot3-starter</artifactId>
+                <version>${mybatis-plus.version}</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <build>
+        <pluginManagement>
+            <plugins>
+                <plugin>
+                    <groupId>org.springframework.boot</groupId>
+                    <artifactId>spring-boot-maven-plugin</artifactId>
+                    <version>${spring-boot.version}</version>
+                    <!--
+                        必须显式绑定 repackage。
+
+                        本项目没有继承 spring-boot-starter-parent（只 import 了 BOM），
+                        而 repackage 的默认执行绑定是 parent 提供的。缺了它，
+                        mvn package 只产出 43KB 的「薄 jar」（仅自己的 class，不含依赖），
+                        放进容器启动即 NoClassDefFoundError。
+
+                        以前一直没暴露，是因为开发时都用 IDEA 直接跑 main，
+                        从没打过可独立执行的 jar。
+                    -->
+                    <executions>
+                        <execution>
+                            <id>repackage</id>
+                            <goals>
+                                <goal>repackage</goal>
+                            </goals>
+                        </execution>
+                    </executions>
+                </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-compiler-plugin</artifactId>
+                    <version>3.13.0</version>
+                    <configuration>
+                        <release>${maven.compiler.release}</release>
+                        <parameters>true</parameters>
+                        <proc>full</proc>
+                        <annotationProcessorPaths>
+                            <path>
+                                <groupId>org.projectlombok</groupId>
+                                <artifactId>lombok</artifactId>
+                                <version>${lombok.version}</version>
+                            </path>
+                        </annotationProcessorPaths>
+                    </configuration>
+                </plugin>
+            </plugins>
+        </pluginManagement>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+</project>

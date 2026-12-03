@@ -1,0 +1,88 @@
+### ============================================================================
+### pricing 服务验证
+### 前置：registry(8761) + pricing(8086) 启动
+###
+### 注意：pricing 是内部服务，【不挂网关】。
+### 只有 trip、payment 这类内部调用方会用它，对外暴露没有意义，
+### 反而增加被刷的风险。什么时候需要对外，再加路由。
+### ============================================================================
+
+
+### 1. 主用例：8500m / 1200s —— 期望 36.75
+### JSON 顺序固定为：ruleId, baseFare, distanceFare, timeFare, totalFare
+POST http://localhost:8086/pricing/quote
+Content-Type: application/json
+
+{
+  "cityId": 1,
+  "distanceM": 8500,
+  "durationS": 1200
+}
+
+### 期望：
+### { "ruleId": 1, "baseFare": 13.00, "distanceFare": 13.75,
+###   "timeFare": 10.00, "totalFare": 36.75 }
+
+
+### 2. 边界：未超起步里程（2000m / 600s）—— 期望 18.00
+### distanceFare 必须是 0，这是最容易写错的分支（忘了判断 > 起步里程 就会算出负数或多余里程费）
+POST http://localhost:8086/pricing/quote
+Content-Type: application/json
+
+{
+  "cityId": 1,
+  "distanceM": 2000,
+  "durationS": 600
+}
+
+### 期望：baseFare=13.00, distanceFare=0.00, timeFare=5.00, totalFare=18.00
+
+
+### 3. 边界：正好卡在起步里程（3000m / 0s）—— 期望 13.00
+### 3000 不大于 3000，所以不该产生里程费。差一点就会变成 13.00 + 0.00 = 13.00 或
+### 若写成 >= 就会产生 0 公里 * 2.5 = 0，两种写法结果相同但语义不同
+POST http://localhost:8086/pricing/quote
+Content-Type: application/json
+
+{
+  "cityId": 1,
+  "distanceM": 3000,
+  "durationS": 0
+}
+
+### 期望：baseFare=13.00, distanceFare=0.00, timeFare=0.00, totalFare=13.00
+
+
+### 4. 城市没配规则 —— 期望 404
+POST http://localhost:8086/pricing/quote
+Content-Type: application/json
+
+{
+  "cityId": 99,
+  "distanceM": 8500,
+  "durationS": 1200
+}
+
+### 期望：{ "code": 404, "message": "该城市未配置计价规则: cityId=99" }
+
+
+### 5. 参数缺失 —— 期望 400
+POST http://localhost:8086/pricing/quote
+Content-Type: application/json
+
+{
+  "cityId": 1
+}
+
+### 期望：{ "code": 400, "message": "distanceM 行驶距离不能为空; durationS 行驶时长不能为空" }
+
+
+### 6. 距离为负 —— 期望 400
+POST http://localhost:8086/pricing/quote
+Content-Type: application/json
+
+{
+  "cityId": 1,
+  "distanceM": -100,
+  "durationS": 600
+}

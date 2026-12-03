@@ -1,0 +1,70 @@
+### ============================================================================
+### 阶段 4：订单事件发送验证
+### 前置：
+###   1. cf-kafka 容器运行中，topic trip-event 已创建（3 分区）
+###   2. trip 服务已重启（含 spring-kafka 依赖）
+###   3. 订单 2126708151467945986 已重置为 status=0
+###   4. 另一个终端窗口已启动 kafka-console-consumer 在监听
+### ============================================================================
+
+
+### 1. 派单 —— 产生 trip.dispatching 事件
+### 期望 200，driverId=2007（GEO 里离得最近的那个）
+POST http://localhost:8085/trips/2126708151467945986/dispatch
+
+### 2. 接单 —— 产生 trip.accepted 事件
+### 1 到 2 必须在 60 秒内，否则派单过期返回 410
+POST http://localhost:8085/trips/2126708151467945986/accept
+Content-Type: application/json
+
+{
+  "driverId": 2007
+}
+
+### 3. 到达 —— 产生 trip.arrived 事件
+POST http://localhost:8085/trips/2126708151467945986/arrive
+Content-Type: application/json
+
+{
+  "driverId": 2007
+}
+
+### 4. 上车 —— 产生 trip.started 事件
+POST http://localhost:8085/trips/2126708151467945986/start
+Content-Type: application/json
+
+{
+  "driverId": 2007
+}
+
+### 5. 完成 —— 产生 trip.completed 事件
+### 这一步还会调 pricing 服务算钱，期望 actualFare=36.75
+POST http://localhost:8085/trips/2126708151467945986/finish
+Content-Type: application/json
+
+{
+  "driverId": 2007,
+  "distanceM": 8500,
+  "durationS": 1200
+}
+
+### 6. 支付 —— 产生 trip.paid 事件
+POST http://localhost:8085/trips/2126708151467945986/pay
+
+
+### ============================================================================
+### 验证点（在第 4 步打开的那个 consumer 窗口里看）
+### ============================================================================
+### 6 条 JSON 依次出现，eventType 分别是：
+###   trip.dispatching → trip.accepted → trip.arrived → trip.started → trip.completed → trip.paid
+###
+### 每条都应该有：
+###   - eventId   每次不同（UUID）
+###   - tripId    全部相同（2126708151467945986）
+###   - driverId  从第 2 条开始是 2007
+###   - occurredAt 时间递增
+###
+### trip 控制台另外会打：
+###   订单事件已发送 tripId=..., type=..., partition=?, offset=?
+###   partition 6 条必须完全一样（同一 tripId 落同一分区）
+###   offset 从 0 递增

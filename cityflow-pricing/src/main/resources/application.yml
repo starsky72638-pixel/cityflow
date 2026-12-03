@@ -1,0 +1,79 @@
+server:
+  port: 8086
+  shutdown: graceful
+
+spring:
+  application:
+    name: cityflow-pricing
+
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:3306}/cf_pricing?useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai&rewriteBatchedStatements=true
+    username: ${MYSQL_USER:root}
+    password: ${MYSQL_PASSWORD:123456}
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 5
+      connection-timeout: 3000
+      max-lifetime: 1800000
+
+  lifecycle:
+    timeout-per-shutdown-phase: 25s
+
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      # 命令超时。不设的话默认无限等，Redis 卡住时请求线程会一直挂在那里
+      timeout: 2000ms
+      # 连接超时单独设，与命令超时区分开
+      connect-timeout: 2000ms
+      lettuce:
+        pool:
+          max-active: 16     # 最大连接数，按并发估算，不是越大越好
+          max-idle: 8
+          min-idle: 2        # 保持 2 个热连接，避免突发流量时现建连接
+          max-wait: 1000ms   # 池满时最多等 1 秒，等不到就快速失败
+
+eureka:
+  client:
+    service-url:
+      defaultZone: http://${EUREKA_HOST:localhost}:${EUREKA_PORT:8761}/eureka/
+  instance:
+    prefer-ip-address: true
+    lease-renewal-interval-in-seconds: 5
+    lease-expiration-duration-in-seconds: 15
+
+mybatis-plus:
+  mapper-locations: classpath*:/mapper/**/*.xml
+  type-aliases-package: com.cityflow.pricing.entity
+  configuration:
+    map-underscore-to-camel-case: true
+    log-impl: org.apache.ibatis.logging.stdout.StdOutImpl
+  global-config:
+    db-config:
+      id-type: assign_id
+      logic-delete-field: deleted
+      logic-delete-value: 1
+      logic-not-delete-value: 0
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      # 默认 never：/actuator/health 只返回 {"status":"UP"}，
+      # 看不到 redis、db 各自的状态。UP 只代表应用存活，不代表依赖都通，
+      # 排查「连不上 Redis」时必须打开这个开关。
+      show-details: always
+
+logging:
+  level:
+    root: info
+    com.cityflow: debug
+    com.netflix.discovery: warn
+    com.netflix.eureka: warn

@@ -1,0 +1,54 @@
+### ============================================================================
+### 完整链路验证：trip → Feign → pricing
+### 订单 id 已写死，不用改
+### 前置：registry(8761) + driver(8082) + trip(8085) + pricing(8086) 全部启动
+### ============================================================================
+
+
+### 1. 派单 —— 期望 200，driverId=2001
+### 这一步只调 driver 服务，不碰 pricing
+POST http://localhost:8085/trips/2126652727569944577/dispatch
+
+### 2. 接单 —— 期望 200，status=2
+POST http://localhost:8085/trips/2126652727569944577/accept
+Content-Type: application/json
+
+{
+  "driverId": 2001
+}
+
+### 3. 到达 —— 期望 200，status=3
+POST http://localhost:8085/trips/2126652727569944577/arrive
+Content-Type: application/json
+
+{
+  "driverId": 2001
+}
+
+### 4. 上车 —— 期望 200，status=4
+POST http://localhost:8085/trips/2126652727569944577/start
+Content-Type: application/json
+
+{
+  "driverId": 2001
+}
+
+### 5. ★ 完成 —— 这一步会调 pricing 服务算钱
+### 期望 200，status=5，actualFare=36.75，activeDriverId=null
+###
+### 如果 actualFare 是 36.75：证明 trip 通过 Feign 从 pricing 拿到了费用，
+### 且计算规则搬到另一个进程后结果完全一致
+###
+### 如果返回 503：pricing 没启动，或者注册表还没同步
+### 如果 actualFare 是 null 或 500：Feign 接线有问题
+POST http://localhost:8085/trips/2126652727569944577/finish
+Content-Type: application/json
+
+{
+  "driverId": 2001,
+  "distanceM": 8500,
+  "durationS": 1200
+}
+
+### 6. 流水 —— 期望 5 条：0→1、1→2、2→3、3→4、4→5
+GET http://localhost:8085/trips/2126652727569944577/logs

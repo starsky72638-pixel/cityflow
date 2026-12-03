@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.cityflow</groupId>
+        <artifactId>cityflow</artifactId>
+        <version>1.0.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>cityflow-gateway</artifactId>
+    <name>cityflow-gateway</name>
+    <description>API 网关</description>
+
+    <dependencies>
+        <!--
+            Spring Cloud 2025.0.0 起的新名字。
+            旧名 spring-cloud-starter-gateway 仍能用，但会打 deprecation 警告。
+
+            ！！绝对不要在这里加 spring-boot-starter-web ！！
+            网关是 WebFlux（响应式 Netty），与 Servlet 栈互斥，
+            同时存在会启动失败：Spring MVC found on classpath, which is incompatible with Spring Cloud Gateway
+        -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-gateway-server-webflux</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-netflix-eureka-client</artifactId>
+        </dependency>
+
+        <!--
+            负载均衡器。Gateway 4.x 已彻底移除 Ribbon，没有它 lb:// 协议解析不了，
+            启动时报 Unable to find instance for cityflow-trip 或
+            No LoadBalancerClient ...
+        -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-loadbalancer</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+
+        <!--
+            限流必须用 reactive 版：网关是 WebFlux 栈，spring-boot-starter-data-redis
+            （Lettuce 的同步 + 连接池那套）会引入阻塞式 RedisConnectionFactory，
+            和 WebFlux 的事件循环冲突，而且 RequestRateLimiter 要的是 ReactiveStringRedisTemplate。
+            加错版本启动时报 "No qualifying bean of type ReactiveStringRedisTemplate"。
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis-reactive</artifactId>
+        </dependency>
+
+        <!--
+            Lettuce 连接池的实现依赖。spring-boot-starter-data-redis-reactive 不带它，
+            没有这个包时 lettuce.pool.* 配置会被静默忽略——不报错，但池根本不生效，
+            排查起来非常费劲（配置写了、启动正常、压力上不去）。
+        -->
+        <dependency>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-pool2</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <optional>true</optional>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+</project>

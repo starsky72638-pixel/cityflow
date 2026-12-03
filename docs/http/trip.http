@@ -1,0 +1,234 @@
+### 1. 正常下单 —— 期望 201、status=0、createdAt 非 null
+POST http://localhost:8080/api/trips
+Content-Type: application/json
+
+{
+  "passengerId": 1001,
+  "cityId": 1,
+  "originLng": 116.397428,
+  "originLat": 39.909187,
+  "originAddress": "北京西站",
+  "destLng": 116.397477,
+  "destLat": 39.908692,
+  "destAddress": "天安门广场"
+}
+
+### 2. 查详情 —— 期望 200，字段完整
+GET http://localhost:8080/api/trips/2125978039491575810
+
+### 3. 乘客不存在 —— 期望 404、{"code":404,"message":"乘客不存在: 9999"}
+POST http://localhost:8080/api/trips
+Content-Type: application/json
+
+{
+  "passengerId": 9999,
+  "cityId": 1,
+  "originLng": 116.397428,
+  "originLat": 39.909187,
+  "originAddress": "北京西站",
+  "destLng": 116.397477,
+  "destLat": 39.908692,
+  "destAddress": "天安门广场"
+}
+
+### 4. 参数缺失 —— 期望 400，message 一次列出所有缺失字段
+POST http://localhost:8080/api/trips
+Content-Type: application/json
+
+{
+  "cityId": 1
+}
+
+### 5. 经度超范围 —— 期望 400、经度必须在 -180 到 180 之间
+POST http://localhost:8080/api/trips
+Content-Type: application/json
+
+{
+  "passengerId": 1001,
+  "cityId": 1,
+  "originLng": 999,
+  "originLat": 39.909187,
+  "originAddress": "北京西站",
+  "destLng": 116.397477,
+  "destLat": 39.908692,
+  "destAddress": "天安门广场"
+}
+
+### 6. 司机列表（上一轮验证过的，顺手复测）
+GET http://localhost:8080/api/drivers?online=true
+
+
+### ============ 派单 / 接单 测试 ============
+### 用下面这一单（已存在，status=0）跑完整流转
+### 顺序执行 7 → 8，不要跳，每一步的期望结果写在上面
+
+
+### 7. 派单 —— 期望 200，driverId=2001（服务分 4.98 最高），attemptNo=1
+POST http://localhost:8080/api/trips/2125978039491575810/dispatch
+
+### 8. 接单 —— 期望 200，status 变 2，driverId 与 activeDriverId 都是 2001，acceptedAt 有值
+POST http://localhost:8080/api/trips/2125978039491575810/accept
+Content-Type: application/json
+
+{
+  "driverId": 2001
+}
+
+### 9. 重复派单 —— 期望 409，"订单当前状态不可派单: 已接单"
+POST http://localhost:8080/api/trips/2125978039491575810/dispatch
+
+### 10. 重复接单 —— 期望 409，"订单当前状态不可接单: 已接单"
+POST http://localhost:8080/api/trips/2125978039491575810/accept
+Content-Type: application/json
+
+{
+  "driverId": 2001
+}
+
+
+### ============ 关键测试：一个司机同时占两单 ============
+
+
+### 11. 新建第二单 —— 期望 201，把返回的 id 填到下面 12/13/14 的 URL 里
+POST http://localhost:8080/api/trips
+Content-Type: application/json
+
+{
+  "passengerId": 1002,
+  "cityId": 1,
+  "originLng": 116.401,
+  "originLat": 39.912,
+  "originAddress": "国贸",
+  "destLng": 116.455,
+  "destLat": 39.938,
+  "destAddress": "望京"
+}
+
+### 12. 派第二单 —— 期望 200，driverId 仍然是 2001（driver.status 未改，所以还是他）
+### 这里的 id 是第 11 步建的第二单，已写死，不用改
+POST http://localhost:8080/api/trips/2125979671545593857/dispatch
+
+### 13. 2001 接第二单 —— 期望 409 "数据冲突，请重试"
+### 这一条就是 uniq_active_driver 唯一索引在起作用：2001 已经有第一单了
+POST http://localhost:8080/api/trips/2125979671545593857/accept
+Content-Type: application/json
+
+{
+  "driverId": 2001
+}
+
+### 14. 2002 接第二单 —— 期望 403 "该司机未被派此单"（这单只派给了 2001）
+POST http://localhost:8080/api/trips/2125979671545593857/accept
+Content-Type: application/json
+
+{
+  "driverId": 2002
+}
+
+
+### ============ 行程推进 2 → 3 → 4 → 5 → 6 ============
+### 第一单 2125978039491575810 此时 status=2（已接单），driver=2001，直接往下走
+
+
+### 15. 司机到达上车点 —— 期望 200，status=3
+POST http://localhost:8080/api/trips/2125978039491575810/arrive
+Content-Type: application/json
+
+{
+  "driverId": 2001
+}
+
+### 16. 乘客上车 —— 期望 200，status=4，startedAt 有值
+POST http://localhost:8080/api/trips/2125978039491575810/start
+Content-Type: application/json
+
+{
+  "driverId": 2001
+}
+
+### 17. 到达目的地 —— 期望 200，status=5
+### actualFare 应为 36.75 = 13 起步 + (8500-3000)/1000*2.5 + (1200/60)*0.5
+### 同时 activeDriverId 必须变成 null（司机已释放）
+POST http://localhost:8080/api/trips/2125978039491575810/finish
+Content-Type: application/json
+
+{
+  "driverId": 2001,
+  "distanceM": 8500,
+  "durationS": 1200
+}
+
+### 18. 支付 —— 期望 200，status=6，paidAt 有值，终态
+POST http://localhost:8080/api/trips/2125978039491575810/pay
+
+### 19. 状态流水 —— 期望按时间正序，能看到 2→3、3→4、4→5、5→6 四条
+GET http://localhost:8080/api/trips/2125978039491575810/logs
+
+### 20. 终态不可再变 —— 期望 409（已支付，出不去）
+POST http://localhost:8080/api/trips/2125978039491575810/cancel
+Content-Type: application/json
+
+{
+  "cancelBy": 1,
+  "reason": "试试能不能取消已支付订单"
+}
+
+### 21. 非接单司机推进订单 —— 期望 403（这单属于 2001，2002 在校验阶段就被拦住）
+POST http://localhost:8080/api/trips/2125978039491575810/arrive
+Content-Type: application/json
+
+{
+  "driverId": 2002
+}
+
+
+### ============ 司机释放验证（关键） ============
+### 目的：证明 finish 和 cancel 都把 active_driver_id 置回了 null，
+### 否则这个司机被唯一索引永久占用，再也接不了新单
+
+
+### 22. 第三单已经建好了：2126146915286228993（中关村 → 五道口，status=0）
+### 不用再点这一步，直接去 23
+
+
+### 23. 派第三单 —— 期望 200，driverId 仍是 2001
+POST http://localhost:8080/api/trips/2126146915286228993/dispatch
+
+### 24. 2001 接第三单 —— 期望 200
+### ★ 这一条能成功，就证明第一单 finish 时确实释放了司机
+POST http://localhost:8080/api/trips/2126146915286228993/accept
+Content-Type: application/json
+
+{
+  "driverId": 2001
+}
+
+### 25. 取消第三单 —— 期望 200，status=7，activeDriverId 变成 null
+POST http://localhost:8080/api/trips/2126146915286228993/cancel
+Content-Type: application/json
+
+{
+  "cancelBy": 2,
+  "reason": "司机临时有事"
+}
+
+### 26. 第四单已经建好了：2126146950619045890（王府井 → 东直门，status=0）
+### 不用再点这一步，直接去 27
+
+
+### 27. 派第四单 —— 期望 200
+POST http://localhost:8080/api/trips/2126146950619045890/dispatch
+
+### 28. 2001 接第四单 —— 期望 200
+### ★ 这一条能成功，就证明第三单 cancel 时释放了司机
+POST http://localhost:8080/api/trips/2126146950619045890/accept
+Content-Type: application/json
+
+{
+  "driverId": 2001
+}
+
+### 29. 查第三单流水 —— 期望 3 条：0→1 派单、1→2 接单、2→7 取消
+GET http://localhost:8080/api/trips/2126146915286228993/logs
+
+

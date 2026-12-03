@@ -1,0 +1,124 @@
+### ============================================================================
+### Redis 缓存验证
+### 前置：cf-redis 容器运行中 + pricing(8086) 启动
+###
+### 判据不是「看返回对不对」（缓存前后返回都一样），
+### 而是「看控制台有没有打 SELECT 语句」。
+### 第一次调用应该有 SELECT，第二次不该有 —— 这就是缓存生效的直接证据。
+### ============================================================================
+
+
+### 1. 第一次算钱 —— 控制台会出现：
+###    ==>  Preparing: SELECT ... FROM pricing_rule WHERE deleted=0 AND (city_id = ? AND enabled = ?)
+###    ==> Parameters: 1(Integer), 1(Integer)
+###    并且日志有 "规则写入缓存 cityId=1, ttl=3xx s"
+POST http://localhost:8086/pricing/quote
+Content-Type: application/json
+
+{
+  "cityId": 1,
+  "distanceM": 8500,
+  "durationS": 1200
+}
+
+### 2. 第二次算钱（同一个请求再点一次）—— 关键
+###    控制台【不应该】再出现 SELECT pricing_rule
+###    日志应该是 "命中规则缓存 cityId=1"
+###    如果又打了一次 SELECT，说明缓存没生效
+POST http://localhost:8086/pricing/quote
+Content-Type: application/json
+
+{
+  "cityId": 1,
+  "distanceM": 8500,
+  "durationS": 1200
+}
+
+### 3. 换一组参数，仍然不该查库（缓存的是规则，不是算好的价格）
+POST http://localhost:8086/pricing/quote
+Content-Type: application/json
+
+{
+  "cityId": 1,
+  "distanceM": 2000,
+  "durationS": 600
+}
+
+### 期望：18.00，且控制台【没有】SELECT
+
+### 4. 不存在的城市 —— 期望 404
+###    这一步会把 __NULL__ 写进缓存（防穿透）
+POST http://localhost:8086/pricing/quote
+Content-Type: application/json
+
+{
+  "cityId": 99,
+  "distanceM": 8500,
+  "durationS": 1200
+}
+
+### 5. 再点一次不存在的城市 —— 期望 404，且控制台【没有】SELECT
+###    说明空值缓存生效，请求没打到数据库
+POST http://localhost:8086/pricing/quote
+Content-Type: application/json
+
+{
+  "cityId": 99,
+  "distanceM": 8500,
+  "durationS": 1200
+}
+
+
+### ============================================================================
+### 用 redis-cli 直接看缓存内容
+### ============================================================================
+### 进入容器：
+###   docker exec -it cf-redis redis-cli
+###
+### 然后依次执行：
+###   KEYS cf:pricing:rule:*
+###     期望：cf:pricing:rule:1 和 cf:pricing:rule:99
+###
+###   GET cf:pricing:rule:1
+###     期望：一段 JSON，含 baseFare / baseDistanceM / perKmFare / perMinuteFare
+###     能肉眼读懂 —— 这就是不用 JDK 序列化的原因
+###
+###   TTL cf:pricing:rule:1
+###     期望：0 < TTL <= 360（300 + 随机抖动）
+###
+###   GET cf:pricing:rule:99
+###     期望：__NULL__
+###
+###   TTL cf:pricing:rule:99
+###     期望：0 < TTL <= 60
+
+
+### ============================================================================
+### 缓存与数据库不一致的验证（这一步最能说明缓存的代价）
+### ============================================================================
+### 操作：在 Database 面板执行
+###   UPDATE cf_pricing.pricing_rule SET base_fare = 15.00 WHERE id = 1;
+###
+### 然后点第 6 步：
+
+### 6. 改价后立即算钱 —— 仍然返回 13.00（旧价）
+###    因为缓存没失效。这就是「缓存不一致」，是缓存的本质代价，不是 bug
+POST http://localhost:8086/pricing/quote
+Content-Type: application/json
+
+{
+  "cityId": 1,
+  "distanceM": 3000,
+  "durationS": 0
+}
+
+### 期望：13.00
+
+### 然后在 redis-cli 里执行：
+###   DEL cf:pricing:rule:1
+###
+### 再点一次第 6 步 —— 期望 15.00
+
+### 最后把数据改回去，避免影响后续测试：
+###   UPDATE cf_pricing.pricing_rule SET base_fare = 13.00 WHERE id = 1;
+###   （改完记得 DEL cf:pricing:rule:1，或者等 5 分钟 TTL 自然过期）

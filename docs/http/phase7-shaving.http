@@ -1,0 +1,33 @@
+### =============================================================================
+### 阶段 7：位置上报削峰 —— 冒烟测试
+### 服务：cityflow-driver :8082
+### 依赖：MySQL(cf_driver) + Redis + Kafka(driver-location topic)
+### =============================================================================
+
+### 1. 同步上报 —— 期望 200，archived=true
+### 链路：查司机 → GEOADD → INSERT 轨迹表 → 返回（用户要等写库完成）
+POST http://localhost:8082/drivers/2001/location/sync
+Content-Type: application/json
+
+{
+  "lng": 116.405,
+  "lat": 39.916
+}
+
+### 2. 异步上报 —— 期望 202，accepted=true
+### 链路：写 Kafka → 立刻返回（不等写库）
+### 注意：202 表示「已入队」，不代表轨迹表已经有这行
+POST http://localhost:8082/drivers/2001/location/async
+Content-Type: application/json
+
+{
+  "lng": 116.406,
+  "lat": 39.917
+}
+
+### 3. 查司机 —— 确认 2001 存在且 cityId=1（不存在的话上面两步会 404）
+GET http://localhost:8082/drivers/2001
+
+### 4. 查附近 —— 确认 Redis GEO 已更新到第 2 步上报的位置（116.406, 39.917）
+### 期望：2001 排第一且 distanceM 接近 0
+GET http://localhost:8082/drivers/nearby?cityId=1&lng=116.406&lat=39.917&radius=3000&limit=5

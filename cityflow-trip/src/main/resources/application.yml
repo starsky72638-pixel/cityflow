@@ -1,0 +1,159 @@
+server:
+  port: 8085
+  shutdown: graceful
+  tomcat:
+    mbeanregistry:
+      # Spring Boot 3.4 起 Tomcat 的 MBean 注册表默认关闭，
+      # 不开的话 tomcat.threads.busy / tomcat.threads.config.max 这两个指标根本不存在，
+      # 压测时无法判断「线程池有没有打满」。仅为观测指标，不影响业务。
+      enabled: true
+
+spring:
+  application:
+    name: cityflow-trip
+
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    # 订单、派单、流水、乘客都在 cf_trip
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:3306}/cf_trip?useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai&rewriteBatchedStatements=true
+    username: ${MYSQL_USER:root}
+    password: ${MYSQL_PASSWORD:123456}
+    hikari:
+      # 压测实测：10 条连接时 Hikari 等待连接峰值 135~189，而 CPU 只用 27%~61%，
+      # 说明瓶颈是连接数而非算力。扩容到 30 条（MySQL max_connections 默认 151，够用）。
+      # 单连接成本约 256KB，30 条约 7.5MB，可忽略。
+      maximum-pool-size: 30
+      minimum-idle: 10
+      connection-timeout: 3000
+      max-lifetime: 1800000
+
+  lifecycle:
+    timeout-per-shutdown-phase: 25s
+
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      timeout: 2000ms
+      connect-timeout: 2000ms
+      lettuce:
+        pool:
+          max-active: 16
+          max-idle: 8
+          min-idle: 2
+          max-wait: 1000ms
+
+  kafka:
+    bootstrap-servers: ${KAFKA_SERVERS:localhost:9092}
+    producer:
+      # acks=all：所有 ISR（同步副本）写成功才返回。单节点下等于 leader 落盘。
+      # 设成 1 或 0 会在 broker 宕机时丢消息，订单事件丢了就是账对不上。
+      acks: all
+      retries: 3
+      # 幂等生产者：网络重试时 broker 端自动去重，避免同一条事件重复落盘。
+      # 需要 acks=all + retries>0 才生效。
+      properties:
+        enable.idempotence: true
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+
+    consumer:
+      # @KafkaListener 上也会显式写 groupId，这里配默认值
+      group-id: cg-trip-audit
+      # earliest：新组从头消费，能重放历史消息（验证幂等时必须）
+      # 生产环境通常用 latest，避免上线时突然灌入大量历史消息
+      auto-offset-reset: earliest
+      # 必须 false：交给 Spring 的 ack 机制管理，否则 offset 自动提交
+      # 会和手动提交打架，导致「消息没处理完 offset 已提交」
+      enable-auto-commit: false
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+
+    listener:
+      # record：每条消息处理完就提交 offset。
+      # 默认 BATCH 是攒一批再提交，进程崩溃时会重复消费最后一批——
+      # 审计场景对准确性要求高，用 record 更稳（代价是提交更频繁）。
+      ack-mode: record
+
+  cloud:
+    openfeign:
+      client:
+        config:
+          default:
+            # 连接超时：TCP 握手多久算失败。
+            # 默认 10 秒太长——driver 服务挂了的话，每次派单要等 10 秒才报错，
+            # 前端就是这个时间转圈。1 秒足够本地和同机房跨服务建连。
+            connect-timeout: 1000
+            # 读超时：请求发出后等响应多久。
+            # 候选召回是内存查询 + 一次 SQL，正常 10ms 内返回，3 秒是极宽松的上限。
+            # 超过说明 driver 出问题了，快速失败比一直等着好。
+            read-timeout: 3000
+
+eureka:
+  client:
+    service-url:
+      defaultZone: http://${EUREKA_HOST:localhost}:${EUREKA_PORT:8761}/eureka/
+  instance:
+    prefer-ip-address: true
+    lease-renewal-interval-in-seconds: 5
+    lease-expiration-duration-in-seconds: 15
+
+resilience4j:
+  circuitbreaker:
+    instances:
+      # 名字对应 @CircuitBreaker(name = "pricing")
+      pricing:
+        # 统计窗口：最近 10 次调用
+        sliding-window-size: 10
+        # 失败率超过 50% 就打开熔断器
+        failure-rate-threshold: 50
+        # 至少要有 5 次调用才开始统计，避免刚启动时一两次失败就熔断
+        minimum-number-of-calls: 5
+        # 打开后 10 秒进入半开状态，放 3 个请求试探
+        wait-duration-in-open-state: 10s
+        permitted-number-of-calls-in-half-open-state: 3
+        # 慢调用也算失败：超过 3 秒的响应计入失败率
+        slow-call-duration-threshold: 3s
+        slow-call-rate-threshold: 80
+
+  timelimiter:
+    instances:
+      pricing:
+        # 单次调用的硬超时。比 Feign 的 read-timeout(3s) 略大，
+        # 让 Feign 先超时（能拿到更详细的异常），这里作为兜底
+        timeout-duration: 4s
+
+mybatis-plus:
+  mapper-locations: classpath*:/mapper/**/*.xml
+  type-aliases-package: com.cityflow.trip.entity
+  configuration:
+    map-underscore-to-camel-case: true
+    log-impl: org.apache.ibatis.logging.nologging.NoLoggingImpl
+  global-config:
+    db-config:
+      id-type: assign_id
+      logic-delete-field: deleted
+      logic-delete-value: 1
+      logic-not-delete-value: 0
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,circuitbreakers,circuitbreakerevents
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      # 排查「某个依赖挂了」时必须打开，否则只看到 {"status":"UP"}
+      show-details: always
+
+logging:
+  level:
+    root: info
+    com.cityflow: debug
+    # Feign 调用的 DEBUG 日志，能看到「选了哪个实例、请求发到哪」。
+    # 排查「明明服务起来了却调不到」时，这两行是关键线索。
+    com.cityflow.trip.client: debug
+    com.netflix.discovery: warn
+    com.netflix.eureka: warn

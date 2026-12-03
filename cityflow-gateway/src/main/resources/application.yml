@@ -1,0 +1,125 @@
+server:
+  port: 8080
+  shutdown: graceful
+
+spring:
+  application:
+    name: cityflow-gateway
+
+  # ------------------------------------------------------------------
+  # 限流用的 Redis。必须是 reactive（Lettuce）——见 pom 里的注释。
+  # 超时压得很短：Redis 卡住时宁可放行（见 RateLimitFilter 的 defaultIfEmpty），
+  # 也不能让网关线程停在这里等。
+  #
+  # 连接池 + share-native-connection: false：
+  #   Lettuce 默认所有请求共用一条 TCP 连接。压测实测，500 并发下这条连接成了串行瓶颈，
+  #   网关 QPS 从 2,480 掉到 1,278，P50 从 136ms 涨到 362ms。
+  #   关掉共享连接、开池之后每个并发请求才能各走一条连接。
+  # ------------------------------------------------------------------
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      timeout: 500ms
+      connect-timeout: 500ms
+      lettuce:
+        pool:
+          max-active: 32
+          max-idle: 16
+          min-idle: 8
+        share-native-connection: false
+
+  cloud:
+    gateway:
+      # ------------------------------------------------------------------
+      # gateway → 下游服务的连接池。
+      # 不显式配的话，Reactor Netty 的默认连接数由 CPU 核数决定，远小于 500 并发，
+      # 请求会在网关侧排队等空闲连接。实测关掉限流后 QPS 仍只有直连的 31%
+      # （2,480 vs 7,950），P50 136ms，就是这个排队造成的。
+      # ------------------------------------------------------------------
+      httpclient:
+        pool:
+          max-connections: 1000
+          max-idle-time: 30s
+        connect-timeout: 2000
+        response-timeout: 10s
+      server:
+        webflux:
+          routes:
+            # ------------------------------------------------------------------
+            # 订单服务
+            # 对外：/api/trips/123/dispatch
+            # 转发：/trips/123/dispatch  → cityflow-trip:8085
+            # StripPrefix=1 剥掉第一段路径 /api
+            # ------------------------------------------------------------------
+            - id: trip-route
+              uri: lb://cityflow-trip
+              predicates:
+                - Path=/api/trips/**
+              filters:
+                - StripPrefix=1
+
+            # ------------------------------------------------------------------
+            # 司机服务
+            # 对外：/api/drivers?online=true
+            # 转发：/drivers?online=true  → cityflow-driver:8082
+            # ------------------------------------------------------------------
+            - id: driver-route
+              uri: lb://cityflow-driver
+              predicates:
+                - Path=/api/drivers/**
+              filters:
+                - StripPrefix=1
+
+# ----------------------------------------------------------------------
+# 限流参数（取值依据见 docs/01-service-governance.md 第 3.1 节）
+#
+#   replenish-rate 1500  稳态每秒放行数
+#   burst-capacity 3000  桶容量 = 允许的瞬时突发
+#   requested-tokens 1   每个请求消耗的令牌数（重接口可调到 2~5）
+#
+# 1500 不是拍脑袋：00 文档假设峰值 2000 QPS，阈值取 1500 留 25% 余量，
+# 超出的部分在网关直接被挡，不会打到 trip/driver。
+# ----------------------------------------------------------------------
+cityflow:
+  ratelimit:
+    enabled: true
+    replenish-rate: 1500
+    burst-capacity: 3000
+    requested-tokens: 1
+    # 健康检查和指标端点不限流，否则 Prometheus 抓取会先把自己限死
+    whitelist:
+      - /actuator
+
+eureka:
+  client:
+    service-url:
+      defaultZone: http://${EUREKA_HOST:localhost}:${EUREKA_PORT:8761}/eureka/
+  instance:
+    prefer-ip-address: true
+    lease-renewal-interval-in-seconds: 5
+    lease-expiration-duration-in-seconds: 15
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,gateway
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+logging:
+  level:
+    root: info
+    # 压测期间必须是 info。
+    # org.springframework.cloud.gateway 开到 debug 会为每条请求打印路由匹配和 filter 链，
+    # 1500 QPS 就是每秒上万行；IDEA 控制台是同步输出，直接把网关吞吐拖到 2000 以下
+    # （实测：debug 下经网关只有 2,480 QPS，而直连 driver 是 7,950）。
+    # 平时排查路由问题再临时改回 debug。
+    com.cityflow: info
+    org.springframework.cloud.gateway: info
+    reactor.netty.http.client: info
+    com.netflix.discovery: warn
+    com.netflix.eureka: warn

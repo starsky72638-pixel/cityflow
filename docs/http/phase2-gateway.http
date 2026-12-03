@@ -1,0 +1,46 @@
+### ============================================================================
+### 阶段 2 网关验证
+### 前置：四个进程都启动
+###   cityflow-registry  8761
+###   cityflow-driver    8082
+###   cityflow-trip      8085
+###   cityflow-gateway   8080   ← 新增
+### ============================================================================
+
+
+### 1. 通过网关查司机 —— 期望 7 条
+### 网关匹配 /api/drivers/** → StripPrefix=1 剥掉 /api → 转发到 cityflow-driver:8082/drivers
+GET http://localhost:8080/api/drivers?online=true
+
+### 2. 对照：直连 driver 服务 —— 结果应与第 1 步完全一致
+GET http://localhost:8082/drivers?online=true
+
+### 3. 通过网关查订单 —— 期望 200，status=6（已支付）
+GET http://localhost:8080/api/trips/2126187063310913538
+
+### 4. 反证：不带 /api 前缀走网关 —— 期望 404
+### 网关的路由规则是 /api/**，StripPrefix 只在转发时剥前缀，不改变匹配规则。
+### 这一步能证明「对外路径」和「对内路径」确实是两套。
+GET http://localhost:8080/drivers
+
+### 5. 通过网关下单 —— 期望 201，记下返回的 id
+POST http://localhost:8080/api/trips
+Content-Type: application/json
+
+{
+  "passengerId": 1001,
+  "cityId": 1,
+  "originLng": 116.42,
+  "originLat": 39.92,
+  "originAddress": "东四十条",
+  "destLng": 116.46,
+  "destLat": 39.99,
+  "destAddress": "奥林匹克公园"
+}
+
+### 6. 通过网关派单 —— 全链路：gateway → trip → Feign → driver
+### 期望 200，driverId 应该是 2001（服务分最高且空闲）
+POST http://localhost:8080/api/trips/2126300394424188930/dispatch
+
+### 7. 网关路由表 —— 确认两条路由都注册成功
+GET http://localhost:8080/actuator/gateway/routes

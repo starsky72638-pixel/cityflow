@@ -1,0 +1,122 @@
+server:
+  port: 8082
+  shutdown: graceful
+  tomcat:
+    mbeanregistry:
+      # 与 trip 一致：不开的话 tomcat.threads.busy / config.max 这两个指标不存在，
+      # 压测时无法判断「Tomcat 线程池有没有打满」。仅为观测，不影响业务。
+      enabled: true
+
+spring:
+  application:
+    name: cityflow-driver
+
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    # 注意：库名是 cf_driver，不是阶段 1 的 cf_trip
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:3306}/cf_driver?useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai&rewriteBatchedStatements=true
+    username: ${MYSQL_USER:root}
+    password: ${MYSQL_PASSWORD:123456}
+    hikari:
+      # 压测实测：10 条连接时同步上报被卡在 1567 QPS，等待连接峰值 189，CPU 仅 27%。
+      # 扩容到 30 条。注意位置异步版的消费者也用这个池，扩容对消费速度同样有收益。
+      maximum-pool-size: 30
+      minimum-idle: 10
+      connection-timeout: 3000
+      max-lifetime: 1800000
+
+  lifecycle:
+    timeout-per-shutdown-phase: 25s
+
+  kafka:
+    bootstrap-servers: ${KAFKA_SERVERS:localhost:9092}
+    producer:
+      # 位置数据容忍极小概率丢失（5 秒后就有新上报），所以不用 all。
+      # acks=1 只等 leader 落盘，吞吐比 all 高一个档次，这里选吞吐。
+      acks: 1
+      retries: 3
+      # 攒 5ms 再发，把并发上报的小包合并成批，显著提高 producer 吞吐
+      properties:
+        linger.ms: 5
+        batch.size: 32768
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+    consumer:
+      group-id: cg-location-archive
+      # 新组从最新位置开始，避免重启时把历史位置全部重放一遍
+      auto-offset-reset: latest
+      max-poll-records: 500
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    listener:
+      # batch：容器按「一批消息」调用监听方法，入参是 List<ConsumerRecord>。
+      # 不设成 batch 的话容器仍按单条模式调用，方法签名对不上会直接启动失败。
+      type: batch
+      # 与 topic 分区数（3）一致，3 个消费者线程并行写库
+      concurrency: 3
+      # 一批处理完后再提交位点。整批失败会重投，靠轨迹表的唯一索引 + INSERT IGNORE 保证幂等
+      ack-mode: batch
+
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      timeout: 2000ms
+      connect-timeout: 2000ms
+      lettuce:
+        pool:
+          max-active: 32     # 位置写入是高频操作，比 pricing 的连接数给得多
+          max-idle: 16
+          min-idle: 4
+          max-wait: 1000ms
+
+eureka:
+  client:
+    service-url:
+      defaultZone: http://${EUREKA_HOST:localhost}:${EUREKA_PORT:8761}/eureka/
+
+  instance:
+    prefer-ip-address: true
+    # 注册中心地址默认用主机名，容器/多网卡环境下常常解析不到，用 IP 最稳
+
+    # 心跳间隔，默认 30 秒。调小到 5 秒，本地改完代码重启后能快速重新注册。
+    lease-renewal-interval-in-seconds: 5
+    # 过期时间，默认 90 秒。调小到 15 秒，停服务后 15 秒内就从列表消失。
+    lease-expiration-duration-in-seconds: 15
+
+mybatis-plus:
+  mapper-locations: classpath*:/mapper/**/*.xml
+  type-aliases-package: com.cityflow.driver.entity
+  configuration:
+    map-underscore-to-camel-case: true
+    log-impl: org.apache.ibatis.logging.nologging.NoLoggingImpl
+  global-config:
+    db-config:
+      id-type: assign_id
+      logic-delete-field: deleted
+      logic-delete-value: 1
+      logic-not-delete-value: 0
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      # 默认 never：/actuator/health 只返回 {"status":"UP"}，
+      # 看不到 db / redis / kafka 各自的状态。UP 只代表聚合结果，
+      # 排查「到底哪个依赖挂了」和 K8s 配探针时都需要明细。
+      show-details: always
+
+logging:
+  level:
+    root: info
+    # 压测期间必须是 info：DriverGeoService 每次上报都打一行 debug 日志，
+    # 几千 QPS 下会产生几十万行控制台输出，IDEA 控制台同步阻塞，会污染耗时统计。
+    # 平时调试改回 debug 即可。
+    com.cityflow: info
+    com.netflix.discovery: warn
+    com.netflix.eureka: warn
