@@ -1,0 +1,43 @@
+# 公共环境变量。
+#
+# 关于 MYSQL_HOST / REDIS_HOST / KAFKA_SERVERS 为什么是 192.168.65.254：
+#   MySQL 跑在 Windows 宿主（本机 mysqld），Redis 和 Kafka 跑在 Docker（compose），
+#   三者都不在 K8s 集群内。Pod 需要通过 Docker Desktop 的宿主内部地址访问它们。
+#
+#   为什么不写 host.docker.internal：kind 节点的 /etc/hosts 里没有这个别名，
+#   Pod 的 hosts 又由 kubelet 生成，也拿不到。实测只有显式写 IP 才通。
+#
+#   为什么用 IPv4 而不是 host.docker.internal 解析出的 IPv6：
+#   docker run --rm alpine getent hosts host.docker.internal 返回的是
+#   fdc4:f303:9324::254，IPv6 字面量在 JDBC URL 里必须加方括号，容易出错。
+#   实测 192.168.65.254:3306 可达，固定用 IPv4。
+#
+# 换机器或 Docker Desktop 重置网络后这个 IP 会变，用以下命令重新确认：
+#   docker run --rm alpine getent hosts host.docker.internal
+#   docker exec desktop-control-plane bash -c 'cat < /dev/null > /dev/tcp/192.168.65.254/3306 && echo OK'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cityflow-config
+  namespace: cityflow
+data:
+  MYSQL_HOST: "192.168.65.254"
+  MYSQL_PORT: "3306"
+  MYSQL_USER: "root"
+
+  REDIS_HOST: "192.168.65.254"
+  REDIS_PORT: "6379"
+
+  # 9095 是 compose 里 kafka 专门给 K8s 加的 listener：
+  # 容器内监听 kafka:9095，对外宣告 192.168.65.254:9095（宿主机地址）。
+  # 为什么不用 9092：那是 EXTERNAL listener，宣告的是 localhost:9092，
+  # Pod 拿到后会去连自己的 localhost，必然失败。
+  # 为什么不用 9093：那是 INTERNAL listener，宣告 kafka:9093，
+  # 这个名字只在 compose 网络内可解析，kind 节点解析不到。
+  KAFKA_SERVERS: "192.168.65.254:9095"
+
+  # 服务名即 DNS 名：registry 的 Service 建好之后，集群内可直接解析
+  EUREKA_HOST: "cityflow-registry"
+  EUREKA_PORT: "8761"
+  # 用服务名注册而不是 Pod IP：Pod 重建后 IP 会变，靠 DNS 才稳定
+  EUREKA_INSTANCE_PREFER_IP_ADDRESS: "false"

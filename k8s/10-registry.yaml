@@ -1,0 +1,79 @@
+# 注册中心：整套服务发现的根，必须最先就绪。
+#
+# Service 名 cityflow-registry 就是集群内的 DNS 名，
+# 其余 4 个服务的 EUREKA_HOST 都指向它（见 01-configmap.yaml）。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cityflow-registry
+  namespace: cityflow
+  labels:
+    app: cityflow-registry
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cityflow-registry
+  template:
+    metadata:
+      labels:
+        app: cityflow-registry
+    spec:
+      containers:
+        - name: registry
+          image: cityflow/registry:dev
+          # 镜像 tag 是 dev 不是 latest，默认策略本就是 IfNotPresent，
+          # 但显式写出来，避免以后换成 latest 时被 kubelet 反复去 docker.io 拉取。
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8761
+          env:
+            # Eureka 对外宣告的主机名。用 Service 名，不用 Pod IP。
+            - name: EUREKA_HOSTNAME
+              value: cityflow-registry
+          # 探针先用 /actuator/health：registry 的 application.yml 里没配 management 段，
+          # 而 /actuator/health/liveness 需要 probes 显式启用（或 K8s 环境自动探测）。
+          # 用 /actuator/health 一定存在，不会因端点缺失导致 Pod 无限重启。
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8761
+            # Eureka Server 启动约 10~15 秒，25 秒后再开始探，留足余量
+            initialDelaySeconds: 25
+            periodSeconds: 5
+            failureThreshold: 10
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8761
+            # 远大于启动耗时，只用于「进程假死」场景，不参与启动判定
+            initialDelaySeconds: 90
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            # limits 会被 JVM 读到：Dockerfile 里的 MaxRAMPercentage=60
+            # 乘以 512Mi 约等于 307MB 堆，对 Eureka Server 足够
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cityflow-registry
+  namespace: cityflow
+  labels:
+    app: cityflow-registry
+spec:
+  # ClusterIP：只给集群内的服务访问，宿主机想看 Eureka 页面用 port-forward
+  type: ClusterIP
+  selector:
+    app: cityflow-registry
+  ports:
+    - name: http
+      port: 8761
+      targetPort: 8761

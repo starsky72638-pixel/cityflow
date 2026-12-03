@@ -1,0 +1,77 @@
+# 司机服务：MySQL(cf_driver) + Redis(GEO) + Kafka(driver-location 消费)
+#
+# Kafka 地址现在指向 192.168.65.254:9092，只能连通、不能正常消费——
+# broker 返回的元数据里宣告的是 localhost:9092，Pod 会去连自己。
+# 需要在 compose 的 kafka 里加 K8S listener（9094）后，把 ConfigMap 的
+# KAFKA_SERVERS 改成 192.168.65.254:9094。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cityflow-driver
+  namespace: cityflow
+  labels:
+    app: cityflow-driver
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cityflow-driver
+  template:
+    metadata:
+      labels:
+        app: cityflow-driver
+    spec:
+      containers:
+        - name: driver
+          image: cityflow/driver:dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8082
+          envFrom:
+            - configMapRef:
+                name: cityflow-config
+            - secretRef:
+                name: cityflow-secret
+          env:
+            - name: EUREKA_INSTANCE_HOSTNAME
+              value: cityflow-driver
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8082
+            initialDelaySeconds: 20
+            periodSeconds: 5
+            failureThreshold: 10
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8082
+            initialDelaySeconds: 80
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            # driver 实测进程 RSS 约 350MB（堆 144MB + 元空间 + 线程栈 + 直接内存）
+            # 1Gi 的 60% 约 600MB 堆，留足余量又不至于挤占其他 Pod
+            requests:
+              memory: "384Mi"
+              cpu: "200m"
+            limits:
+              memory: "1Gi"
+              cpu: "1000m"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cityflow-driver
+  namespace: cityflow
+  labels:
+    app: cityflow-driver
+spec:
+  type: ClusterIP
+  selector:
+    app: cityflow-driver
+  ports:
+    - name: http
+      port: 8082
+      targetPort: 8082

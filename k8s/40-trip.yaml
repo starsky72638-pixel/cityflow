@@ -1,0 +1,71 @@
+# 行程服务：MySQL(cf_trip) + Redis(ZSet 延迟队列) + Kafka(trip-event 生产/消费)
+# 同时通过 Feign 调 pricing 和 driver，依赖 Eureka 里的服务发现
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cityflow-trip
+  namespace: cityflow
+  labels:
+    app: cityflow-trip
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cityflow-trip
+  template:
+    metadata:
+      labels:
+        app: cityflow-trip
+    spec:
+      containers:
+        - name: trip
+          image: cityflow/trip:dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8085
+          envFrom:
+            - configMapRef:
+                name: cityflow-config
+            - secretRef:
+                name: cityflow-secret
+          env:
+            - name: EUREKA_INSTANCE_HOSTNAME
+              value: cityflow-trip
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8085
+            initialDelaySeconds: 25
+            periodSeconds: 5
+            failureThreshold: 10
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8085
+            initialDelaySeconds: 90
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests:
+              memory: "384Mi"
+              cpu: "200m"
+            limits:
+              memory: "1Gi"
+              cpu: "1000m"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cityflow-trip
+  namespace: cityflow
+  labels:
+    app: cityflow-trip
+spec:
+  type: ClusterIP
+  selector:
+    app: cityflow-trip
+  ports:
+    - name: http
+      port: 8085
+      targetPort: 8085

@@ -326,6 +326,74 @@ kubectl -n cityflow run curl --rm -it --image=curlimages/curl -- \
 
 预估：3~4 小时（第一次写 YAML 会反复改，正常）。
 
+#### 实施结果（2026-12-04 完成）
+
+集群：Docker Desktop 内置 K8s **v1.34.3，但底层是 kind 单节点**（不是旧版的 kubeadm），
+节点名 `desktop-control-plane`。
+
+清单共 7 个文件：`k8s/00-namespace.yaml`、`01-configmap.yaml`、`10-registry.yaml`、
+`20-pricing.yaml`、`30-driver.yaml`、`40-trip.yaml`、`50-gateway.yaml`。
+MySQL 密码用 `kubectl create secret` 命令行注入，不落文件。
+
+验收结果：
+
+| 判据 | 实测 |
+|---|---|
+| 5 个 Pod | 全部 `1/1 Running` |
+| 服务发现 | CoreDNS 解析 `cityflow-pricing.cityflow.svc.cluster.local` → 10.96.132.169 |
+| 网关链路 | `curl localhost:8080/api/drivers/2001` → **200** |
+| 异步削峰 | `POST /location/async` → **202** |
+| Kafka 消费 | `bootstrap.servers=[192.168.65.254:9095]`，`LAG=0` |
+
+#### 三个与 compose 阶段不同的坑
+
+**1. kind 集群的 Pod 访问不到宿主机，`host.docker.internal` 不可用**
+
+kind 节点的 `/etc/hosts` 里只有它自己，没有 Docker Desktop 注入的那条别名；
+Pod 的 hosts 又由 kubelet 生成，也拿不到。必须直接用宿主内部地址：
+
+```yaml
+MYSQL_HOST: "192.168.65.254"
+REDIS_HOST: "192.168.65.254"
+```
+
+**注意用 IPv4**：`docker run --rm alpine getent hosts host.docker.internal` 返回的是
+`fdc4:f303:9324::254`（IPv6），IPv6 字面量写进 JDBC URL 必须加方括号，容易出错。
+实测 `192.168.65.254:3306` 可达。换机器或重置 Docker 网络后该 IP 会变。
+
+**2. Kafka 需要第三个 listener，专门给 Pod 用**
+
+compose 阶段的两个 listener 都不行：
+
+- `EXTERNAL://localhost:9092` 宣告 localhost，Pod 会连自己
+- `INTERNAL://kafka:9093` 宣告 kafka，这个名字只在 compose 网络内可解析，kind 节点解析不到
+
+解：加 `K8S://kafka:9095`，宣告 `192.168.65.254:9095`：
+
+```yaml
+KAFKA_LISTENERS: INTERNAL://kafka:9093,CONTROLLER://127.0.0.1:9094,EXTERNAL://kafka:9092,K8S://kafka:9095
+KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9093,EXTERNAL://localhost:9092,K8S://192.168.65.254:9095
+ports: ["9092:9092", "9095:9095"]
+```
+
+**3. NodePort 在 Docker Desktop 的 kind 集群里不映射到宿主机**
+
+`Service type: NodePort` 建好后 `PORT(S)` 正确显示 `8080:30080/TCP`，但宿主机
+`curl localhost:30080` 返回 `000`（TCP 都建不起来）。原因是 kind 需要
+`extraPortMappings` 才能把节点端口映射出来，而 Docker Desktop 创建集群时没有配。
+
+验证阶段用 `kubectl port-forward svc/cityflow-gateway 8080:8080` 替代。
+生产环境对应的是 Ingress 或云厂商 LoadBalancer，不是 NodePort。
+
+#### 与阶段 E 的衔接
+
+探针目前统一用 `/actuator/health`（registry 的 yml 里没有 management 段，
+`/health/liveness` 需要 probes 显式启用）。阶段 E 要做的是：
+
+- 拆分 liveness / readiness，语义不同（存活 vs 可接流量）
+- 按实测启动耗时校准 `initialDelaySeconds`
+- 加 HPA 与滚动更新策略
+
 ---
 
 ### 阶段 E：K8s 生产特性

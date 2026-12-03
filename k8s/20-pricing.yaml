@@ -1,0 +1,73 @@
+# 计价服务：只依赖 MySQL(cf_pricing) + Redis，不碰 Kafka
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cityflow-pricing
+  namespace: cityflow
+  labels:
+    app: cityflow-pricing
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cityflow-pricing
+  template:
+    metadata:
+      labels:
+        app: cityflow-pricing
+    spec:
+      containers:
+        - name: pricing
+          image: cityflow/pricing:dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8086
+          envFrom:
+            # ConfigMap 提供 MYSQL_HOST / REDIS_HOST / EUREKA_HOST 等公共变量
+            - configMapRef:
+                name: cityflow-config
+            # Secret 提供 MYSQL_PASSWORD，覆盖 yml 里的默认值
+            - secretRef:
+                name: cityflow-secret
+          env:
+            # 注册进 Eureka 的名字用 Service 名，不用 Pod IP
+            - name: EUREKA_INSTANCE_HOSTNAME
+              value: cityflow-pricing
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8086
+            initialDelaySeconds: 20
+            periodSeconds: 5
+            failureThreshold: 10
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8086
+            initialDelaySeconds: 80
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cityflow-pricing
+  namespace: cityflow
+  labels:
+    app: cityflow-pricing
+spec:
+  type: ClusterIP
+  selector:
+    app: cityflow-pricing
+  ports:
+    - name: http
+      port: 8086
+      targetPort: 8086

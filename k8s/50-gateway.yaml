@@ -1,0 +1,79 @@
+# 网关：唯一对外入口。
+#
+# 用 NodePort 而不是 Ingress：单节点 kind 集群装 Ingress Controller 要多一层组件，
+# 而 NodePort 直接映射到宿主机，验证链路够用。
+# kind 集群会把 NodePort 映射到宿主机的 localhost，所以宿主机直接
+#   curl http://localhost:30080/api/drivers/2001
+# 就能打到网关。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cityflow-gateway
+  namespace: cityflow
+  labels:
+    app: cityflow-gateway
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cityflow-gateway
+  template:
+    metadata:
+      labels:
+        app: cityflow-gateway
+    spec:
+      containers:
+        - name: gateway
+          image: cityflow/gateway:dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: cityflow-config
+            - secretRef:
+                name: cityflow-secret
+          env:
+            - name: EUREKA_INSTANCE_HOSTNAME
+              value: cityflow-gateway
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 5
+            failureThreshold: 10
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8080
+            initialDelaySeconds: 60
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            # WebFlux/Netty 比 Tomcat 栈轻，但限流要走 Redis，给足 CPU
+            requests:
+              memory: "256Mi"
+              cpu: "200m"
+            limits:
+              memory: "512Mi"
+              cpu: "1000m"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cityflow-gateway
+  namespace: cityflow
+  labels:
+    app: cityflow-gateway
+spec:
+  # NodePort：宿主机可通过 localhost:30080 访问
+  type: NodePort
+  selector:
+    app: cityflow-gateway
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      nodePort: 30080
