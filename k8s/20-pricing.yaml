@@ -34,20 +34,35 @@ spec:
             # 注册进 Eureka 的名字用 Service 名，不用 Pod IP
             - name: EUREKA_INSTANCE_HOSTNAME
               value: cityflow-pricing
-          readinessProbe:
+          # 启动期专用探针：最多容忍 5 分钟。
+          # 启动成功后 liveness 才接管，避免「启动慢」被误判成「进程死了」。
+          # 2026-12-04 那次 CrashLoopBackOff 的根因就是这个：开机时 5 个 JVM
+          # 抢 CPU，/actuator/health 响应超过 5 秒，liveness 连续失败后容器被 SIGTERM。
+          startupProbe:
             httpGet:
-              path: /actuator/health
+              path: /actuator/health/liveness
               port: 8086
-            initialDelaySeconds: 20
             periodSeconds: 5
-            failureThreshold: 10
+            failureThreshold: 60
+            timeoutSeconds: 3
+          # 存活：只看 JVM 自身，不碰数据库和 Redis。
+          # 必须用 /health/liveness 而不是 /health —— 后者聚合了 db/redis，
+          # Redis 抖一下就会让 5 个容器同时被判死并重启，把 10 秒的抖动放大成分钟级故障。
           livenessProbe:
             httpGet:
-              path: /actuator/health
+              path: /actuator/health/liveness
               port: 8086
-            initialDelaySeconds: 80
-            periodSeconds: 20
+            periodSeconds: 10
             failureThreshold: 3
+            timeoutSeconds: 3
+          # 就绪：这里才检查外部依赖。失败只摘流量，不重启容器。
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8086
+            periodSeconds: 5
+            failureThreshold: 3
+            timeoutSeconds: 3
           resources:
             requests:
               memory: "256Mi"

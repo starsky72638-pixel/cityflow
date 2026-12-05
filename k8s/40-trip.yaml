@@ -32,20 +32,30 @@ spec:
           env:
             - name: EUREKA_INSTANCE_HOSTNAME
               value: cityflow-trip
-          readinessProbe:
+          # 启动期专用探针：最多容忍 5 分钟，启动成功后 liveness 才接管
+          startupProbe:
             httpGet:
-              path: /actuator/health
+              path: /actuator/health/liveness
               port: 8085
-            initialDelaySeconds: 25
             periodSeconds: 5
-            failureThreshold: 10
+            failureThreshold: 60
+            timeoutSeconds: 3
+          # 存活：只看 JVM 自身
           livenessProbe:
             httpGet:
-              path: /actuator/health
+              path: /actuator/health/liveness
               port: 8085
-            initialDelaySeconds: 90
-            periodSeconds: 20
+            periodSeconds: 10
             failureThreshold: 3
+            timeoutSeconds: 3
+          # 就绪：检查 db / redis / 服务注册，失败只摘流量
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8085
+            periodSeconds: 5
+            failureThreshold: 3
+            timeoutSeconds: 3
           resources:
             requests:
               memory: "384Mi"

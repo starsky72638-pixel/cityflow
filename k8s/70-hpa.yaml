@@ -1,0 +1,43 @@
+# HPA：按 CPU 使用率自动扩缩容。
+#
+# 只给 gateway 配：它是唯一对外入口，压测时最先承压，
+# 也是「扩容到 3 个副本」最容易演示出效果的服务。
+#
+# CPU 利用率的计算方式：实际用量 / requests.cpu。
+# gateway 的 requests.cpu = 200m，目标 70% 意味着单 Pod 超过 140m 就扩容。
+# 注意分母是 requests 不是 limits —— 这也是 requests 必须按真实占用给的原因：
+# 给太小会导致轻微负载就触发扩容，给太大会永远不扩。
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: cityflow-gateway
+  namespace: cityflow
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: cityflow-gateway
+  minReplicas: 1
+  maxReplicas: 3
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    # 扩容要快：压测只有 1 分钟，等太久看不到效果
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 15
+    # 缩容要慢：避免负载抖动导致副本数反复上下
+    scaleDown:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 30

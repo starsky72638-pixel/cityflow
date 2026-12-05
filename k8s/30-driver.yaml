@@ -36,20 +36,31 @@ spec:
           env:
             - name: EUREKA_INSTANCE_HOSTNAME
               value: cityflow-driver
-          readinessProbe:
+          # 启动期专用探针：最多容忍 5 分钟，启动成功后 liveness 才接管
+          startupProbe:
             httpGet:
-              path: /actuator/health
+              path: /actuator/health/liveness
               port: 8082
-            initialDelaySeconds: 20
             periodSeconds: 5
-            failureThreshold: 10
+            failureThreshold: 60
+            timeoutSeconds: 3
+          # 存活：只看 JVM 自身。不检查 Kafka —— broker 短暂不可用不应该导致
+          # driver 被重启，消费端本来就会自动重连。
           livenessProbe:
             httpGet:
-              path: /actuator/health
+              path: /actuator/health/liveness
               port: 8082
-            initialDelaySeconds: 80
-            periodSeconds: 20
+            periodSeconds: 10
             failureThreshold: 3
+            timeoutSeconds: 3
+          # 就绪：检查 db / redis / 服务注册，失败只摘流量
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8082
+            periodSeconds: 5
+            failureThreshold: 3
+            timeoutSeconds: 3
           resources:
             # driver 实测进程 RSS 约 350MB（堆 144MB + 元空间 + 线程栈 + 直接内存）
             # 1Gi 的 60% 约 600MB 堆，留足余量又不至于挤占其他 Pod

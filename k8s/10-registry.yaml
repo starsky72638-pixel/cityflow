@@ -32,25 +32,32 @@ spec:
             # Eureka 对外宣告的主机名。用 Service 名，不用 Pod IP。
             - name: EUREKA_HOSTNAME
               value: cityflow-registry
-          # 探针先用 /actuator/health：registry 的 application.yml 里没配 management 段，
-          # 而 /actuator/health/liveness 需要 probes 显式启用（或 K8s 环境自动探测）。
-          # 用 /actuator/health 一定存在，不会因端点缺失导致 Pod 无限重启。
-          readinessProbe:
+          # registry 的 application.yml 里没有 management 段，没有
+          # /health/liveness 端点，所以三个探针都用 /actuator/health。
+          # 这对 registry 是安全的：它不依赖任何外部组件，health 只反映自身。
+          #
+          # 启动期专用：最多容忍 5 分钟
+          startupProbe:
             httpGet:
               path: /actuator/health
               port: 8761
-            # Eureka Server 启动约 10~15 秒，25 秒后再开始探，留足余量
-            initialDelaySeconds: 25
             periodSeconds: 5
-            failureThreshold: 10
+            failureThreshold: 60
+            timeoutSeconds: 3
           livenessProbe:
             httpGet:
               path: /actuator/health
               port: 8761
-            # 远大于启动耗时，只用于「进程假死」场景，不参与启动判定
-            initialDelaySeconds: 90
-            periodSeconds: 20
+            periodSeconds: 10
             failureThreshold: 3
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8761
+            periodSeconds: 5
+            failureThreshold: 3
+            timeoutSeconds: 3
           resources:
             # limits 会被 JVM 读到：Dockerfile 里的 MaxRAMPercentage=60
             # 乘以 512Mi 约等于 307MB 堆，对 Eureka Server 足够

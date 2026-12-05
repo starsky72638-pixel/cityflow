@@ -14,6 +14,16 @@ metadata:
     app: cityflow-gateway
 spec:
   replicas: 1
+  # 零中断滚动更新：
+  #   maxUnavailable: 0 → 任何时候都不允许「可用副本数」低于期望值，
+  #                       即必须先起新 Pod、就绪后再删旧 Pod
+  #   maxSurge: 1       → 允许临时多出 1 个 Pod 占用资源
+  # 默认策略是 25%/25%，在 replicas=1 时等于「先删后起」，会有一段时间没有可用实例。
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app: cityflow-gateway
@@ -22,6 +32,8 @@ spec:
       labels:
         app: cityflow-gateway
     spec:
+      # 给优雅停机留足时间：Spring 处理完在途请求后才退出
+      terminationGracePeriodSeconds: 30
       containers:
         - name: gateway
           image: cityflow/gateway:dev
@@ -29,6 +41,15 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+          # 为什么需要 preStop：
+          # Pod 被删除时，「从 Service Endpoints 摘除」和「发 SIGTERM」是并行的，
+          # 不是先摘后停。如果立刻 SIGTERM，kube-proxy 可能还没更新转发规则，
+          # 新请求仍会被转发到这个正在退出的 Pod，造成 502/503。
+          # sleep 5 秒让 Endpoints 先收敛，这 5 秒内 Pod 仍在正常服务。
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 5"]
           envFrom:
             - configMapRef:
                 name: cityflow-config
@@ -37,20 +58,31 @@ spec:
           env:
             - name: EUREKA_INSTANCE_HOSTNAME
               value: cityflow-gateway
-          readinessProbe:
+          # 启动期专用探针：最多容忍 5 分钟，启动成功后 liveness 才接管
+          startupProbe:
             httpGet:
-              path: /actuator/health
+              path: /actuator/health/liveness
               port: 8080
-            initialDelaySeconds: 15
             periodSeconds: 5
-            failureThreshold: 10
+            failureThreshold: 60
+            timeoutSeconds: 3
+          # 存活：只看 JVM 自身。网关依赖 Redis 做限流，但 Redis 短暂不可用
+          # 时 RateLimitFilter 是「放行」而不是拒绝，所以不该因此重启网关。
           livenessProbe:
             httpGet:
-              path: /actuator/health
+              path: /actuator/health/liveness
               port: 8080
-            initialDelaySeconds: 60
-            periodSeconds: 20
+            periodSeconds: 10
             failureThreshold: 3
+            timeoutSeconds: 3
+          # 就绪：Redis 不通时摘掉流量，避免限流失效期间继续接请求
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8080
+            periodSeconds: 5
+            failureThreshold: 3
+            timeoutSeconds: 3
           resources:
             # WebFlux/Netty 比 Tomcat 栈轻，但限流要走 Redis，给足 CPU
             requests:

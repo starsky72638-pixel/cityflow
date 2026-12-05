@@ -394,6 +394,104 @@ ports: ["9092:9092", "9095:9095"]
 - 按实测启动耗时校准 `initialDelaySeconds`
 - 加 HPA 与滚动更新策略
 
+#### 阶段 E 实施结果（2026-12-05 完成）
+
+**1. 探针拆分：从「重启放大器」改成正确的三层语义**
+
+起因是一次真实的故障：重启电脑后 compose 里的 Redis 没起，5 个服务的
+`/actuator/health` 全部返回 503，liveness 判定失败，kubelet 发 SIGTERM
+（Exit Code 143），5 个容器同时进 CrashLoopBackOff。
+
+根因不是配置错误，是**探针用法错误**：liveness 检查了外部依赖。
+Redis 抖动 10 秒被放大成 3 分钟的全局故障。
+
+改法：
+
+| 服务 | startup | liveness | readiness |
+|---|---|---|---|
+| registry | `/actuator/health` | `/actuator/health` | `/actuator/health` |
+| pricing / driver / trip / gateway | `/health/liveness` | `/health/liveness` | `/health/readiness` |
+
+registry 特殊：它的 yml 里没有 management 段，没有 probes 端点；但它不依赖
+任何外部组件，用 `/actuator/health` 做 liveness 是安全的。
+
+验证（故障注入）：`docker stop cityflow-redis-1` 后等 30 秒，
+5 个 Pod 仍 `1/1 Running`、`RESTARTS` 保持 0；恢复 Redis 后自动正常。
+对比改造前：同样的操作会让 5 个容器同时重启。
+
+**2. startupProbe 解决「启动慢被误杀」**
+
+`periodSeconds: 5, failureThreshold: 60` 给足 5 分钟启动窗口，
+启动成功后 liveness 才接管。副作用是启动更快——新 Pod 从创建到 `1/1`
+只要 15~26 秒（以前要等满 `initialDelaySeconds`）。
+
+**3. HPA：实测副本 1 → 3**
+
+metrics-server 需要三个额外条件（都容易漏）：
+
+- RBAC 里要有 `RoleBinding` 到内置的 `extension-apiserver-authentication-reader`
+  （否则 panic：`configmaps "extension-apiserver-authentication" is forbidden`）
+- 要有 `ClusterRoleBinding` 到 `system:auth-delegator`
+- 要有独立的 `APIService` 对象（否则 `kubectl top` 报 `Metrics API not available`，
+  即使 Pod 是 Running）
+
+镜像用阿里云 `registry.cn-hangzhou.aliyuncs.com/google_containers/metrics-server:v0.7.2`
+拉取后 `ctr -n k8s.io images import` 导入 kind 节点
+（`docker cp` 到 `/tmp` 会失败，要复制到 `/root`）。
+
+实测数据（gateway，requests.cpu=200m，目标 70%）：
+
+| 时刻 | CPU | 副本 |
+|---|---|---|
+| 0~75s | 1~3% | 1 |
+| 105s | 400% | 1 |
+| 2m | 499% | 2 |
+| 2m15s | 500% | 3 |
+| 2m45s | 6% | 3（压测结束） |
+| 3m46s | 3% | 2（缩容开始） |
+
+CPU 400% 不是 bug：分母是 requests（200m），400% = 实际 800m。
+
+**4. 零中断滚动更新**
+
+```yaml
+strategy:
+  rollingUpdate:
+    maxSurge: 1
+    maxUnavailable: 0
+```
+
+默认策略 25%/25% 在 `replicas: 1` 时等于「先删后起」，会有一段无可用实例。
+
+配合优雅停机：
+
+```yaml
+terminationGracePeriodSeconds: 30
+lifecycle:
+  preStop:
+    exec:
+      command: ["sh", "-c", "sleep 5"]
+```
+
+`preStop` 那 5 秒是必要的：Pod 删除时「从 Endpoints 摘除」和「发 SIGTERM」
+是并行的，不是先摘后停；立刻 SIGTERM 会让 kube-proxy 还没更新规则时
+仍有请求打到正在退出的 Pod。
+
+实测更替顺序：新 Pod `1/1` 之后旧 Pod 才 `Terminating`，无空窗。
+
+**已知限制**：严格验证「零 5xx」需要 Ingress 或 LoadBalancer 把流量分散到多个
+Pod；`kubectl port-forward` 只绑单个 Pod，滚动时通道直接断，得到的是
+`000`（连接失败）而不是 5xx，属于测试手段的限制。
+
+**5. 遗留项**
+
+- `/health/readiness` 默认只含 `readinessState`，不检查 db/redis。
+  要让它真正反映依赖，需在 yml 加
+  `management.endpoint.health.group.readiness.include: readinessState,db,redis,discoveryComposite`。
+  注意 gateway 不应包含 redis——它的限流设计是「Redis 挂了放行」，
+  readiness 若查 redis 会导致 Redis 一挂网关就摘流量，比降级放行更糟。
+- Dockerfile 的 `-Xlog:gc*` 应降级为 `-Xlog:gc`，否则业务日志被 GC 淹没。
+
 ---
 
 ### 阶段 E：K8s 生产特性

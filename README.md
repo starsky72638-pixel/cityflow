@@ -130,6 +130,6 @@ EUREKA_HOST  EUREKA_PORT
 - [x] 熔断降级、并发压测、连接池调优、批量写优化
 - [x] 网关令牌桶限流 + 统一错误格式
 - [x] Docker 镜像化 + Compose 编排
-- [x] Kubernetes 部署（5 个服务 + Service 发现 + 探针 + 资源限制）
-- [ ] HPA 自动扩缩容与滚动更新
+- [x] Kubernetes 部署（5 个服务 + Service 发现 + 三类探针 + 资源限制）
+- [x] HPA 自动扩缩容（压测时副本 1 → 3）与零中断滚动更新
 - [ ] Prometheus + Grafana 监控面板

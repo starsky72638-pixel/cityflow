@@ -140,7 +140,7 @@ public class HttpLoadTest {
     private static final int TOTAL = 500_000;
 
     /** 压测时长上限（秒）。0 表示只按 TOTAL 计数，不限时 */
-    private static final int DURATION_SECONDS = 10;
+    private static final int DURATION_SECONDS = 60;
 
     /**
      * 并发数 = 常驻虚拟线程数。

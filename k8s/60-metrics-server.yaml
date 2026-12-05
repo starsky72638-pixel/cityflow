@@ -1,0 +1,170 @@
+# metrics-server：给 HPA 提供 CPU/内存指标。
+#
+# 为什么自己写而不是 apply 官方 YAML：
+#   官方清单从 raw.githubusercontent.com 下载，国内经常超时；
+#   而且官方清单里的镜像在 registry.k8s.io，kind 节点的 containerd 拉不到。
+#   自己写一份，镜像改用能拉通的地址，再用 ctr 导入节点。
+#
+# 关键参数 --kubelet-insecure-tls：
+#   kind 的 kubelet 用的是自签证书，metrics-server 默认会校验 TLS，
+#   不跳过就报 x509: certificate signed by unknown authority，指标永远拿不到。
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: metrics-server
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: system:metrics-server
+rules:
+  - apiGroups: [""]
+    resources: ["nodes/metrics"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods", "nodes"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: system:metrics-server
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:metrics-server
+subjects:
+  - kind: ServiceAccount
+    name: metrics-server
+    namespace: kube-system
+---
+# 下面两个绑定不是可选项，缺一个 metrics-server 就 panic。
+#
+# metrics-server 是「聚合 API Server」：它把自己注册成 apiserver 的一个扩展，
+# 通过 metrics.k8s.io 这个 API 组对外提供指标。作为 apiserver 的一部分，它必须：
+#   1. 读 kube-system/extension-apiserver-authentication（里面是客户端 CA 配置）
+#   2. 能校验调用方的 token 和权限
+# 这两件事的权限由 K8s 内置的 Role / ClusterRole 提供，不在自定义 ClusterRole 里。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: metrics-server-auth-reader
+  namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: extension-apiserver-authentication-reader
+subjects:
+  - kind: ServiceAccount
+    name: metrics-server
+    namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: metrics-server:system:auth-delegator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+  - kind: ServiceAccount
+    name: metrics-server
+    namespace: kube-system
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: metrics-server
+  namespace: kube-system
+  labels:
+    k8s-app: metrics-server
+spec:
+  selector:
+    k8s-app: metrics-server
+  ports:
+    - name: https
+      port: 443
+      protocol: TCP
+      targetPort: https
+---
+# 这一步是「把 metrics.k8s.io 这个 API 组挂到 apiserver 上」。
+# 没有它，kubectl top 会报 Metrics API not available，
+# 因为 apiserver 不知道这个 API 组由谁提供服务。
+#
+# 换句话说：Deployment 让 metrics-server 跑起来，APIService 让它被 apiserver 认领。
+# 两者缺一不可，官方清单里这是一个独立对象，很容易漏。
+apiVersion: apiregistration.k8s.io/v1
+kind: APIService
+metadata:
+  name: v1beta1.metrics.k8s.io
+  labels:
+    k8s-app: metrics-server
+spec:
+  group: metrics.k8s.io
+  groupPriorityMinimum: 100
+  # metrics-server 用的是启动时自签的证书，apiserver 不认，
+  # 所以这里必须跳过校验，否则 apiserver 调它时会 x509 报错
+  insecureSkipTLSVerify: true
+  service:
+    name: metrics-server
+    namespace: kube-system
+  version: v1beta1
+  versionPriority: 100
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: metrics-server
+  namespace: kube-system
+  labels:
+    k8s-app: metrics-server
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      k8s-app: metrics-server
+  template:
+    metadata:
+      labels:
+        k8s-app: metrics-server
+    spec:
+      serviceAccountName: metrics-server
+      containers:
+        - name: metrics-server
+          image: registry.k8s.io/metrics-server/metrics-server:v0.7.2
+          # 镜像由本地导入，不走网络
+          imagePullPolicy: IfNotPresent
+          args:
+            - --cert-dir=/tmp
+            - --secure-port=10250
+            - --kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname
+            - --kubelet-use-node-status-port
+            - --metric-resolution=15s
+            # kind 的 kubelet 证书是自签的，必须跳过校验
+            - --kubelet-insecure-tls
+          ports:
+            - name: https
+              containerPort: 10250
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: https
+              scheme: HTTPS
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: https
+              scheme: HTTPS
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 200Mi
+            limits:
+              memory: 300Mi
